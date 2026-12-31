@@ -1,0 +1,128 @@
+# The whole stack: PostgreSQL, Redis, the gateway API and the dashboard.
+#
+#   cp .env.example .env      # then fill in every CHANGE_ME value
+#   docker compose up --build
+#   open http://localhost:8080
+#
+# Credentials come from .env. There are no default passwords: compose refuses
+# to start if they are unset.
+#
+# To run only the infrastructure (and the gateway on the host):
+#   docker compose up postgres redis
+
+name: mcp-gateway
+
+x-gateway-environment: &gateway-environment
+  # Inside the compose network the services reach each other by name. These
+  # override whatever host-oriented URLs .env carries.
+  # Use URL-safe characters in POSTGRES_PASSWORD and REDIS_PASSWORD.
+  GATEWAY_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+  GATEWAY_REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+  GATEWAY_LOG_FORMAT: json
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB in .env}
+    ports:
+      # Loopback only: the database is never exposed on the LAN.
+      - "127.0.0.1:${POSTGRES_PORT:-5433}:5432"
+    volumes:
+      # postgres:18+ keeps data under /var/lib/postgresql/<major>/
+      - postgres_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:8-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}"]
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD}
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Applies database migrations, then exits. The gateway starts only after
+  # this has succeeded.
+  migrate:
+    build: ./backend
+    image: mcp-gateway-backend
+    command: ["alembic", "upgrade", "head"]
+    env_file: ${GATEWAY_ENV_FILE:-.env}
+    environment: *gateway-environment
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  backend:
+    build: ./backend
+    image: mcp-gateway-backend
+    restart: unless-stopped
+    env_file: ${GATEWAY_ENV_FILE:-.env}
+    environment: *gateway-environment
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    # No published port: the API is reachable only through the dashboard's
+    # nginx, which is what makes trusting its X-Forwarded-For header safe.
+    expose:
+      - "8000"
+    volumes:
+      # The directory a filesystem MCP server can be pointed at.
+      - gateway_data:/data
+      # The only writable home. npx and uvx download MCP server packages here
+      # and run them from here. MCP servers are started with a minimal
+      # environment (HOME, PATH and little else), so the tools' default
+      # locations under HOME are what has to be writable. A volume, not tmpfs,
+      # so the packages are executable and survive restarts.
+      - gateway_home:/home/gateway
+    # Lets GATEWAY_LLM_BASE_URL=http://host.docker.internal:11434/v1 reach an
+    # Ollama running on the host (also on Linux).
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: ["ALL"]
+    security_opt:
+      - no-new-privileges:true
+
+  frontend:
+    build: ./frontend
+    image: mcp-gateway-frontend
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      # Loopback only. Put a TLS-terminating proxy in front for anything else.
+      - "127.0.0.1:${DASHBOARD_PORT:-8080}:8080"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: ["ALL"]
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  postgres_data:
+  redis_data:
+  gateway_data:
+  gateway_home:
